@@ -1,0 +1,106 @@
+rules_version = '2';
+service cloud.firestore {
+ match /databases/{database}/documents {
+  function google() { return request.auth != null && request.auth.token.firebase.sign_in_provider == 'google.com'; }
+  function uid() { return request.auth.uid; }
+  function tripPath(t) { return /databases/$(database)/documents/trips/$(t); }
+  function invitePath(t,i) { return /databases/$(database)/documents/trips/$(t)/invitations/$(i); }
+  function member(t) { return google() && uid() in get(tripPath(t)).data.members; }
+  function owner(t) { return google() && get(tripPath(t)).data.owner == uid(); }
+  function active(t,i) { return get(tripPath(t)).data.activeInviteId == i; }
+  function validId(s) { return s is string && s.matches('^[a-f0-9]{64}$'); }
+  function only(keys) { return request.resource.data.diff(resource.data).affectedKeys().hasOnly(keys); }
+  function advances() { return request.resource.data.revision == resource.data.revision + 1 && request.resource.data.updatedAt == request.time; }
+  function shape(d) {
+   return d.keys().hasAll(['owner','members','profiles','maxMembers','revision','activeInviteId','updatedAt'])
+    && d.keys().hasOnly(['owner','members','profiles','maxMembers','revision','activeInviteId','updatedAt'])
+    && d.owner is string && d.members is list && d.members.size() >= 1 && d.members.size() <= d.maxMembers
+    && d.members.toSet().size() == d.members.size() && d.owner in d.members && d.maxMembers == 2
+    && d.profiles is map && d.profiles.keys().hasAll(d.members) && d.profiles.keys().hasOnly(d.members)
+    && d.revision is int && (d.activeInviteId == null || validId(d.activeInviteId));
+  }
+  function accepted(t,i,o) {
+   let old = get(invitePath(t,i)).data;
+   let next = getAfter(invitePath(t,i)).data;
+   return old.status == 'PENDING' && old.expiresAt > request.time && old.owner == o
+     && next.status == 'ACCEPTED' && next.acceptedBy == uid() && next.acceptedAt == request.time;
+  }
+  function claim(t) {
+   let old = resource.data;
+   let next = request.resource.data;
+   return !(uid() in old.members) && validId(old.activeInviteId) && old.members.size() < old.maxMembers
+    && next.members.size() == old.members.size()+1 && next.members.hasAll(old.members) && uid() in next.members
+    && next.profiles.diff(old.profiles).affectedKeys().hasOnly([uid()]) && next.profiles[uid()] is string && next.profiles[uid()].size() <= 120
+    && next.activeInviteId == null && only(['members','profiles','activeInviteId','revision','updatedAt'])
+    && accepted(t,old.activeInviteId,old.owner);
+  }
+  function ownerChange(t) {
+   let old = resource.data;
+   let next = request.resource.data;
+   return uid() == old.owner && (
+    (only(['activeInviteId','revision','updatedAt']) && (
+      (validId(next.activeInviteId) && old.activeInviteId == null && old.members.size() < old.maxMembers
+        && !exists(invitePath(t,next.activeInviteId)) && getAfter(invitePath(t,next.activeInviteId)).data.status == 'PENDING') ||
+      (next.activeInviteId == null && validId(old.activeInviteId) && getAfter(invitePath(t,old.activeInviteId)).data.status in ['REVOKED','EXPIRED']))) ||
+    (only(['members','profiles','revision','updatedAt']) && old.members.size() == 2 && next.members == [uid()]
+      && next.profiles.keys().hasOnly([uid()]) && next.profiles[uid()] == old.profiles[uid()]));
+  }
+  function recordWrite(t) {
+   let next = getAfter(tripPath(t)).data;
+   return google() && uid() in next.members && next.updatedAt == request.time
+    && ((!exists(tripPath(t)) && next.owner == uid() && next.revision == 1) ||
+      (exists(tripPath(t)) && uid() in get(tripPath(t)).data.members && next.revision == get(tripPath(t)).data.revision+1));
+  }
+  function recordShape(d) {
+   return d.keys().hasAll(['value','rev','deleted','updatedBy','updatedAt']) && d.keys().hasOnly(['value','rev','deleted','updatedBy','updatedAt'])
+    && d.rev is int && d.rev > 0 && d.deleted is bool && d.updatedBy == uid() && d.updatedAt == request.time
+    && ((d.deleted && d.value == null) || (!d.deleted && d.value is map));
+  }
+  function recordTypeShape(c,i,d) {
+   return d.deleted || (c == 'fields' && d.value.keys().hasOnly(['name','value']) && (
+     (i == 'dHJpcA' && d.value.name == 'trip') || (i == 'Zng' && d.value.name == 'fx') ||
+     (i == 'bWV0YQ' && d.value.name == 'meta') || (i == 'c2VsZWN0ZWRUcmF2ZWxQbGFu' && d.value.name == 'selectedTravelPlan') ||
+     (i == 'd2VhdGhlcg' && d.value.name == 'weather') || (i == 'aXNzdWVSZXNvbHV0aW9ucw' && d.value.name == 'issueResolutions'))) ||
+    (c == 'days' && d.value.keys().hasOnly(['day','order']) && d.value.day is map && d.value.order is int && d.value.day.date is string) ||
+    (c == 'items' && d.value.keys().hasOnly(['dayId','item','index']) && d.value.dayId is string && d.value.item is map && d.value.item.id is string && d.value.index is int);
+  }
+  match /trips/{tripId} {
+   allow get,list: if google() && uid() in resource.data.members;
+   allow create: if google() && shape(request.resource.data) && request.resource.data.owner == uid()
+    && request.resource.data.members == [uid()] && request.resource.data.profiles[uid()] is string
+    && request.resource.data.profiles[uid()].size() <= 120 && request.resource.data.activeInviteId == null
+    && request.resource.data.revision == 1 && request.resource.data.updatedAt == request.time;
+   allow update: if google() && shape(request.resource.data) && advances() && (
+    (uid() in resource.data.members && only(['revision','updatedAt'])) || claim(tripId) || ownerChange(tripId));
+   allow delete: if false;
+   match /invitations/{inviteId} {
+    allow get: if google() && (owner(tripId) || (validId(inviteId) && resource.data.status == 'PENDING' && resource.data.expiresAt > request.time && active(tripId,inviteId)));
+    allow list: if owner(tripId);
+    allow create: if owner(tripId) && validId(inviteId) && request.resource.data.keys().hasOnly(['owner','status','expiresAt','createdAt'])
+      && request.resource.data.owner == uid() && request.resource.data.status == 'PENDING' && request.resource.data.createdAt == request.time
+      && request.resource.data.expiresAt > request.time && request.resource.data.expiresAt <= request.time + duration.value(7,'d')
+      && getAfter(tripPath(tripId)).data.activeInviteId == inviteId;
+    allow update: if google() && resource.data.status == 'PENDING' && active(tripId,inviteId) && (
+      (owner(tripId) && only(['status','closedAt']) && request.resource.data.status in ['REVOKED','EXPIRED']
+        && request.resource.data.closedAt == request.time && getAfter(tripPath(tripId)).data.activeInviteId == null) ||
+      (resource.data.expiresAt > request.time && !member(tripId) && only(['status','acceptedBy','acceptedAt'])
+        && request.resource.data.status == 'ACCEPTED' && request.resource.data.acceptedBy == uid() && request.resource.data.acceptedAt == request.time
+        && uid() in getAfter(tripPath(tripId)).data.members && getAfter(tripPath(tripId)).data.activeInviteId == null));
+    allow delete: if false;
+   }
+   match /{collection}/{id} {
+    allow read: if collection in ['fields','days','items'] && member(tripId);
+    allow create: if collection in ['fields','days','items'] && recordWrite(tripId) && recordShape(request.resource.data) && recordTypeShape(collection,id,request.resource.data) && request.resource.data.rev == 1;
+    allow update: if collection in ['fields','days','items'] && recordWrite(tripId) && recordShape(request.resource.data) && recordTypeShape(collection,id,request.resource.data) && request.resource.data.rev == resource.data.rev+1;
+    allow delete: if false;
+   }
+   match /auditLogs/{logId} {
+    allow read: if member(tripId);
+    allow create: if recordWrite(tripId) && request.resource.data.keys().hasOnly(['uid','revision','at','targets']) && request.resource.data.uid == uid()
+      && request.resource.data.at == request.time && request.resource.data.revision == getAfter(tripPath(tripId)).data.revision && request.resource.data.targets is list;
+    allow update,delete: if false;
+   }
+  }
+  match /{document=**} { allow read,write: if false; }
+ }
+}
